@@ -140,8 +140,8 @@ kevent_dump(const struct kevent64_s *kev)
     return ((const char *) &buf[0]);
 }
 
-int
-kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
+static int
+kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src, int32_t qos)
 {
     struct knote  *kn = NULL;
     struct filter *filt;
@@ -186,6 +186,7 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
                 return (-1);
             }
             kevent_64_to_int(src, &kn->kev);
+            kn->kev.qos = qos;
             kn->kev.flags &= ~EV_ENABLE;
             kn->kev.flags |= EV_ADD;//FIXME why?
 			kn->kn_kq = kq;
@@ -242,6 +243,21 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
     if ((src->flags & EV_DELETE) || ((kn->kn_flags & KNFL_DEFER_DELETE) && (src->flags & EV_ENABLE))) {
         rv = knote_delete(filt, kn);
         dbg_printf("knote_delete returned %d", rv);
+        /*
+         * The filter may keep an event that already took a message off its source (a mach port event
+         * the server processed while a thread waited). It is delivered after this deletion, so the
+         * deletion is deferred like one of a disabled knote: EINPROGRESS now, and the event, flagged
+         * EV_DELETE as in xnu, ends the knote. The owner of the udata reclaims it only then.
+         * The knote is not freed before kqueue_cleanup(), so its flags can be read here.
+         */
+        if (rv == 0 && (src->flags & EV_DELETE) && !(src->flags & EV_ENABLE) &&
+                (src->flags & EV_DISPATCH2) == EV_DISPATCH2 &&
+                (kn->kev.flags & EV_DISPATCH2) == EV_DISPATCH2 &&
+                (kn->kn_flags & KNFL_LATE_EVENT)) {
+            kn->kn_flags |= KNFL_LATE_DELETE_ACK;
+            errno = EINPROGRESS;
+            return (-1);
+        }
     } else if ((src->flags & (EV_ADD | EV_DISABLE)) == EV_ADD && src->filter == EVFILT_TIMER) {
         /*
          * x86Sim: EV_ADD on an existing timer re-arms it with the new deadline, as XNU's
@@ -253,6 +269,8 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
          */
         kn->kev.udata = src->udata;
         rv = filt->kn_modify(filt, kn, src);
+        if (qos)
+            kn->kev.qos = qos;
         kn->kev.flags &= ~EV_DISABLE;
         dbg_printf("kn_modify (timer re-arm) returned %d", rv);
     } else if (src->flags & EV_DISABLE) {
@@ -266,16 +284,25 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
     } else if (src->flags & EV_ADD || src->flags == 0 || src->flags & EV_RECEIPT) {
         kn->kev.udata = src->udata;
         rv = filt->kn_modify(filt, kn, src);
+        if ((src->flags & EV_ADD) && qos)
+            kn->kev.qos = qos;
         dbg_printf("kn_modify returned %d", rv);
     }
 
     return (rv);
 }
 
+int
+kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
+{
+    return kevent_copyin_one_qos(kq, src, 0);
+}
+
 /** @return number of events added to the eventlist */
 static int
 kevent_copyin(struct kqueue *kq, const struct kevent64_s *src, int nchanges,
-        struct kevent64_s *eventlist, int nevents)
+        struct kevent64_s *eventlist, int nevents,
+        const struct kevent_qos_s *change_qos, struct kevent_qos_s *event_qos)
 {
     int status, nret;
 
@@ -283,8 +310,13 @@ kevent_copyin(struct kqueue *kq, const struct kevent64_s *src, int nchanges,
 
     /* TODO: refactor, this has become convoluted to support EV_RECEIPT */
     for (nret = 0; nchanges > 0; src++, nchanges--) {
+        int32_t qos = 0;
+#ifdef DARLING
+        if (change_qos)
+            qos = (change_qos++)->qos;
+#endif
 
-        if (kevent_copyin_one(kq, src) < 0) {
+        if (kevent_copyin_one_qos(kq, src, qos) < 0) {
             dbg_printf("errno=%s",strerror(errno));
             status = errno;
             goto err_path;
@@ -312,6 +344,10 @@ err_path:
             eventlist->flags = src->flags | EV_ERROR;
 #else
             eventlist->flags = EV_ERROR;
+#endif
+#ifdef DARLING
+            if (event_qos)
+                event_qos[nret].qos = qos;
 #endif
             nevents--;
             eventlist++;
@@ -416,10 +452,11 @@ kevent_impl(int kqfd, const struct kevent *changelist, int nchanges,
 extern pthread_mutex_t kq_mtx;
 
 int VISIBLE
-kevent64_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
+kevent64_qos_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
         struct kevent64_s *eventlist, int nevents,
         unsigned int flags,
-        const struct timespec *timeout)
+        const struct timespec *timeout,
+        const struct kevent_qos_s *change_qos, struct kevent_qos_s *event_qos)
 {
     struct kqueue *kq;
     struct timespec timeout_zero = { 0, 0 };
@@ -458,7 +495,7 @@ kevent64_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
      */
     if (nchanges > 0) {
         kqueue_lock(kq);
-        rv = kevent_copyin(kq, changelist, nchanges, eventlist, nevents);
+        rv = kevent_copyin(kq, changelist, nchanges, eventlist, nevents, change_qos, event_qos);
         kqueue_unlock(kq);
         dbg_printf("(%u) changelist: rv=%d", myid, rv);
         if (rv < 0)
@@ -510,7 +547,10 @@ again:
         if (kqops.kevent_wait_exit != NULL)
             rv = kqops.kevent_wait_exit(kq, rv, nevents);
         if (fastpath(rv > 0)) {
-            rv = kqops.kevent_copyout(kq, rv, eventlist, nevents);
+            if (event_qos && kqops.kevent_copyout_qos)
+                rv = kqops.kevent_copyout_qos(kq, rv, eventlist, nevents, event_qos);
+            else
+                rv = kqops.kevent_copyout(kq, rv, eventlist, nevents);
             ret += rv;
         }
 
@@ -561,4 +601,13 @@ out:
     pthread_mutex_unlock(&kq_mtx);
 
     return (rv < 0) ? rv : ret;
+}
+
+int VISIBLE
+kevent64_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
+        struct kevent64_s *eventlist, int nevents,
+        unsigned int flags, const struct timespec *timeout)
+{
+    return kevent64_qos_impl(kqfd, changelist, nchanges, eventlist, nevents, flags,
+            timeout, NULL, NULL);
 }
