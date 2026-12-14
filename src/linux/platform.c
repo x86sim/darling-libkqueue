@@ -257,7 +257,7 @@ linux_kevent_copyout_qos(struct kqueue *kq, int nready,
          * unless it has an event that was taken before (an EVFILT_MACHPORT
          * knote whose message was received before it was deleted).
          */
-        if (((kn->kn_flags & KNFL_KNOTE_DELETED) || (kn->kev.flags & EV_DISABLE))
+        if (((kn->kn_flags & (KNFL_KNOTE_DELETED | KNFL_VANISHED)) || (kn->kev.flags & EV_DISABLE))
                 && !linux_machport_deliverable(kn)) {
             nret--;
             continue;

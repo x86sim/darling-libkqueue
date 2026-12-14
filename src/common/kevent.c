@@ -155,6 +155,12 @@ kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src, int32_t q
     kn = knote_lookup(filt, src);
     dbg_printf("knote_lookup: ident %d == %p", (int)src->ident, kn);
 #ifdef DARLING
+    /* x86Sim: a registration whose descriptor was closed (knote_fdclose) has nothing of the file now given that number:
+       an EV_ADD of it starts afresh */
+    if (kn != NULL && (kn->kn_flags & KNFL_VANISHED) && (src->flags & (EV_ADD | EV_DELETE)) == EV_ADD) {
+        knote_delete(filt, kn);
+        kn = NULL;
+    }
     /*
      * x86Sim (Speed 27): a knote watches a duplicate of the program's descriptor (kn_dupfd). XNU drops a file's knotes
      * when the file is closed; if one survived here (a close libkqueue didn't see, or one deferred), the next file
@@ -196,6 +202,9 @@ kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src, int32_t q
             // this is necessary for now because if we pass back EV_VANISHED, it indicates
             // the source has vanished. we want to do that once we start properly handling it and checking for it,
             // but at the moment it just confuses clients
+            // x86Sim: but remember it was asked for, for what close() does (knote_fdclose)
+            if ((src->flags & (EV_VANISHED | EV_UDATA_SPECIFIC)) == (EV_VANISHED | EV_UDATA_SPECIFIC))
+                kn->kn_flags |= KNFL_REQVANISH;
             kn->kev.flags &= ~EV_VANISHED;
 
             // a filter can name the error, as -errno; any other failure is EBADF
@@ -258,6 +267,9 @@ kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src, int32_t q
             errno = EINPROGRESS;
             return (-1);
         }
+    } else if (kn->kn_flags & KNFL_VANISHED) {
+        /* x86Sim: the filter no longer has it (knote_fdclose); only EV_DELETE does anything */
+        rv = 0;
     } else if ((src->flags & (EV_ADD | EV_DISABLE)) == EV_ADD && src->filter == EVFILT_TIMER) {
         /*
          * x86Sim: EV_ADD on an existing timer re-arms it with the new deadline, as XNU's

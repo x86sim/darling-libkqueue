@@ -269,13 +269,13 @@ kqueue_closed_fd_cb(struct kqueue *kq, void *arg)
 	// and every other registration of the fd: EV_UDATA_SPECIFIC ones are not found by ident alone (upstream libkqueue)
 	struct filter *filt;
 	if (filter_lookup(&filt, kq, EVFILT_READ) == 0)
-		knote_delete_ident(filt, ev[0].ident);
+		knote_fdclose(filt, ev[0].ident);
 	if (filter_lookup(&filt, kq, EVFILT_WRITE) == 0)
-		knote_delete_ident(filt, ev[0].ident);
+		knote_fdclose(filt, ev[0].ident);
 	if (filter_lookup(&filt, kq, EVFILT_SOCK) == 0)
-		knote_delete_ident(filt, ev[0].ident);
+		knote_fdclose(filt, ev[0].ident);
 	if (filter_lookup(&filt, kq, EVFILT_VNODE) == 0)
-		knote_delete_ident(filt, ev[0].ident);
+		knote_fdclose(filt, ev[0].ident);
 }
 
 // this function is too expensive for how often it can be called (which is every time an FD is closed).
