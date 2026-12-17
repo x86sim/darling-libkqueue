@@ -187,7 +187,7 @@ kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src, int32_t q
 #endif
     if (kn == NULL) {
         if (src->flags & EV_ADD) {
-            if ((kn = knote_new()) == NULL) {
+            if ((kn = knote_new(filt)) == NULL) {
                 errno = ENOENT;
                 return (-1);
             }
@@ -358,8 +358,10 @@ err_path:
             eventlist->flags = EV_ERROR;
 #endif
 #ifdef DARLING
-            if (event_qos)
+            if (event_qos) {
                 event_qos[nret].qos = qos;
+                event_qos[nret].ext[2] = event_qos[nret].ext[3] = 0;
+            }
 #endif
             nevents--;
             eventlist++;
@@ -463,13 +465,32 @@ kevent_impl(int kqfd, const struct kevent *changelist, int nchanges,
 
 extern pthread_mutex_t kq_mtx;
 
+/* Older backends only write the note priority into the QoS array. */
+const int VISIBLE kevent64_qos_returns_message_priority = 1;
+const int VISIBLE kevent64_qos_returns_mach_auxiliary = 1;
+
 int VISIBLE
-kevent64_qos_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
+kevent64_qos_data_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
         struct kevent64_s *eventlist, int nevents,
         unsigned int flags,
         const struct timespec *timeout,
-        const struct kevent_qos_s *change_qos, struct kevent_qos_s *event_qos)
+        const struct kevent_qos_s *change_qos, struct kevent_qos_s *event_qos,
+        void *data_out, size_t *data_available)
 {
+    struct kevent_data_area data = {0};
+
+    if (data_available != NULL) {
+        data.base = (uintptr_t)data_out;
+        data.remaining = *data_available;
+#ifdef DARLING
+        data.stack = (flags & KEVENT_FLAG_STACK_DATA) != 0;
+#endif
+        if (data.remaining > UINTPTR_MAX - data.base) {
+            errno = EFAULT;
+            return (-1);
+        }
+    }
+
     struct kqueue *kq;
     struct timespec timeout_zero = { 0, 0 };
     int rv = 0;
@@ -560,7 +581,8 @@ again:
             rv = kqops.kevent_wait_exit(kq, rv, nevents);
         if (fastpath(rv > 0)) {
             if (event_qos && kqops.kevent_copyout_qos)
-                rv = kqops.kevent_copyout_qos(kq, rv, eventlist, nevents, event_qos);
+                rv = kqops.kevent_copyout_qos(kq, rv, eventlist, nevents, event_qos,
+                        data_available ? &data : NULL);
             else
                 rv = kqops.kevent_copyout(kq, rv, eventlist, nevents);
             ret += rv;
@@ -612,7 +634,20 @@ out:
     kqueue_delref(kq);
     pthread_mutex_unlock(&kq_mtx);
 
+    if (rv >= 0 && data_available != NULL)
+        *data_available = data.remaining;
     return (rv < 0) ? rv : ret;
+}
+
+int VISIBLE
+kevent64_qos_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
+        struct kevent64_s *eventlist, int nevents,
+        unsigned int flags,
+        const struct timespec *timeout,
+        const struct kevent_qos_s *change_qos, struct kevent_qos_s *event_qos)
+{
+    return kevent64_qos_data_impl(kqfd, changelist, nchanges, eventlist, nevents, flags,
+            timeout, change_qos, event_qos, NULL, NULL);
 }
 
 int VISIBLE

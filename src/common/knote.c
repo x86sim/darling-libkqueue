@@ -79,11 +79,11 @@ knote_cmp(struct knote *a, struct knote *b)
 RB_GENERATE(knt, knote, kn_entries, knote_cmp)
 
 struct knote *
-knote_new(void)
+knote_new(const struct filter *filt)
 {
 	struct knote *res;
 
-    res = calloc(1, sizeof(struct knote));
+    res = calloc(1, sizeof(*res) + filt->kf_knote_buffer_size);
 	if (res == NULL)
         return (NULL);
 
@@ -184,7 +184,7 @@ knote_free_all_atfork(struct filter *filt)
                 kn->kdata.kn_dupfd = -1;
             }
         }
-        free(kn->kn_extra_buffer); /* x86Sim: EVFILT_MACHPORT's receive buffer */
+        free(kn->kn_mp.buffer); /* x86Sim: EVFILT_MACHPORT's receive buffer (linux/machport.c), NULL for others */
         free(kn);
     }
     pthread_rwlock_init(&filt->kf_knote_mtx, NULL);
@@ -238,11 +238,12 @@ knote_foreach_ident(struct filter *filt, uintptr_t ident, void (*fn)(struct knot
  * at close() that EV_DELETE failed with ENOENT ("BUG in libdispatch client: kevent delete", geod, cloudd, every
  * Network.framework connection). XNU also delivers an EV_VANISHED event if the knote is enabled; that is not done here.
  */
-void
+bool
 knote_fdclose(struct filter *filt, uintptr_t ident)
 {
     struct knote query;
     struct knote *kn;
+    bool removed = false;
 
     memset(&query, 0, sizeof(query));
     query.kev.ident = ident;
@@ -264,7 +265,9 @@ knote_fdclose(struct filter *filt, uintptr_t ident)
             kn->kn_flags |= KNFL_VANISHED;
         } else if (knote_delete(filt, kn) < 0)
             break;
+        removed = true;
     }
+    return removed;
 }
     
 #if DEADWOOD

@@ -52,13 +52,12 @@ struct sock_knote {
     int efd;            /* wakes the knote outside the socket's events */
 };
 
-/* x86Sim: this tree's knote has a kn_extra_buffer pointer (EVFILT_MACHPORT mallocs it), not an inline buffer: the
- * state is allocated with the knote (evfilt_sock_knote_create) and freed with it */
+/* The state follows the knote (the filter's kf_knote_buffer_size): zeroed when the knote is made, freed with it */
 
 static struct sock_knote *
 sock_knote(struct knote *kn)
 {
-    return (struct sock_knote *) kn->kn_extra_buffer;
+    return (struct sock_knote *) (kn + 1);
 }
 
 /*
@@ -241,26 +240,8 @@ evfilt_sock_copyout(struct kevent64_s *dst, struct knote *kn, void *ptr UNUSED)
 }
 
 /* Returns 0, or a negative errno (kn_create's convention, private.h) */
-static int evfilt_sock_knote_create_1(struct filter *filt, struct knote *kn);
-
 int
 evfilt_sock_knote_create(struct filter *filt, struct knote *kn)
-{
-    int ret;
-
-    kn->kn_extra_buffer = calloc(1, sizeof(struct sock_knote));
-    if (kn->kn_extra_buffer == NULL)
-        return (-ENOMEM);
-    ret = evfilt_sock_knote_create_1(filt, kn);
-    if (ret < 0) {
-        free(kn->kn_extra_buffer);
-        kn->kn_extra_buffer = NULL;
-    }
-    return (ret);
-}
-
-static int
-evfilt_sock_knote_create_1(struct filter *filt, struct knote *kn)
 {
     struct sock_knote *sk = sock_knote(kn);
     struct socket_state_4libkqueue st;
@@ -333,8 +314,6 @@ evfilt_sock_knote_delete(struct filter *filt UNUSED, struct knote *kn)
     (void) __close_for_kqueue(kn->kdata.kn_dupfd);
     (void) __close_for_kqueue(sock_knote(kn)->efd);
     kn->kdata.kn_dupfd = -1;
-    free(kn->kn_extra_buffer);
-    kn->kn_extra_buffer = NULL;
     return (0);
 }
 
@@ -383,4 +362,5 @@ const struct filter evfilt_sock = {
     evfilt_sock_knote_delete,
     evfilt_sock_knote_enable,
     evfilt_sock_knote_disable,
+    .kf_knote_buffer_size = sizeof(struct sock_knote),
 };

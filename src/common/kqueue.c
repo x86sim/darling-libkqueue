@@ -125,7 +125,7 @@ void kqueue_cleanup(struct kqueue* kq)
     for (next = kq->kq_tofree.lh_first; next != NULL; next = tmp)
     {
         tmp = next->kn_entries2free.le_next;
-        free(next->kn_extra_buffer); /* x86Sim: EVFILT_MACHPORT's receive buffer (NULL once a socket knote freed its own) */
+        free(next->kn_mp.buffer); /* x86Sim: EVFILT_MACHPORT's receive buffer (linux/machport.c), NULL for others */
         free(next);
     }
     LIST_INIT(&kq->kq_tofree);
@@ -176,6 +176,47 @@ kqueue_close(int kqfd)
 	return result;
 }
 
+#ifdef DARLING
+bool VISIBLE
+kqueue_has_notes(int kqfd)
+{
+    bool has_notes = false;
+
+    pthread_mutex_lock(&kq_mtx);
+    struct kqueue *kq = kqmap != NULL ? kqueue_lookup(kqfd) : NULL;
+    if (kq != NULL)
+        kqueue_addref(kq);
+    pthread_mutex_unlock(&kq_mtx);
+    if (kq == NULL)
+        return false;
+
+    kqueue_lock(kq);
+    for (int i = 0; i < EVFILT_SYSCOUNT; ++i) {
+        if (!RB_EMPTY(&kq->kq_filt[i].kf_knote)) {
+            has_notes = true;
+            break;
+        }
+    }
+    kqueue_unlock(kq);
+
+    pthread_mutex_lock(&kq_mtx);
+    kqueue_delref(kq);
+    pthread_mutex_unlock(&kq_mtx);
+    return has_notes;
+}
+
+bool VISIBLE
+kqueue_set_close_notify(int kqfd, int eventfd)
+{
+    pthread_mutex_lock(&kq_mtx);
+    struct kqueue *kq = kqmap != NULL ? kqueue_lookup(kqfd) : NULL;
+    if (kq != NULL)
+        __atomic_store_n(&kq->kq_close_notify, eventfd, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&kq_mtx);
+    return kq != NULL;
+}
+#endif
+
 struct kqueue_close_context {
 	// optimization to avoid allocations in most cases
 	struct kqueue* kqs_to_check_buffer[32];
@@ -213,13 +254,14 @@ static void kqueue_close_ref_cb(int kqfd, void* kqptr, void* private) {
 };
 
 // Calls fn(kq, arg) for every kqueue, each under its lock. kq_mtx is held only while the kqueues are collected (with a
-// reference each), since fn may take other locks. (x86Sim: willi/darling-libkqueue#5)
+// reference each), since fn may take other locks. (x86Sim: willi/darling-libkqueue#5) fn returns whether it deleted
+// knotes, which a workloop owner is told through the kqueue's close-notify eventfd (kqueue_set_close_notify).
 //
 // FIXME: this is a terrible solution. another (possible better) solution would be to keep a map that maps FDs
 //        to the kqueues they're in. then, each FD would hold a reference on the kqueues they're in and we can
 //        just access those kqueues without additional locks (only the individual kqueue lock).
 static void
-kqueue_foreach(void (*fn)(struct kqueue *, void *), void *arg)
+kqueue_foreach(bool (*fn)(struct kqueue *, void *), void *arg)
 {
 	if (kqmap == NULL)
 		return;
@@ -238,8 +280,16 @@ kqueue_foreach(void (*fn)(struct kqueue *, void *), void *arg)
 		struct kqueue* kq = context.kqs_to_check[i];
 
 		kqueue_lock(kq);
-		fn(kq, arg);
+		bool removed = fn(kq, arg);
 		kqueue_unlock(kq);
+
+#ifdef DARLING
+		int notify = __atomic_load_n(&kq->kq_close_notify, __ATOMIC_RELAXED);
+		if (removed && notify >= 0)
+			eventfd_write(notify, 1);
+#else
+		(void)removed;
+#endif
 	}
 
 	// now release the references we added
@@ -255,27 +305,22 @@ kqueue_foreach(void (*fn)(struct kqueue *, void *), void *arg)
 	}
 }
 
-static void
+static bool
 kqueue_closed_fd_cb(struct kqueue *kq, void *arg)
 {
 	struct kevent64_s *ev = arg;
+	bool removed = false;
 
-	// we don't care whether these operations succeed or not
-	kevent_copyin_one(kq, &ev[0]);
-	kevent_copyin_one(kq, &ev[1]);
-	kevent_copyin_one(kq, &ev[2]);
-	kevent_copyin_one(kq, &ev[3]);
+	// a deletion that finds no knote fails, which is all right
+	for (int i = 0; i < 4; ++i)
+		removed |= kevent_copyin_one(kq, &ev[i]) == 0;
 
 	// and every other registration of the fd: EV_UDATA_SPECIFIC ones are not found by ident alone (upstream libkqueue)
 	struct filter *filt;
-	if (filter_lookup(&filt, kq, EVFILT_READ) == 0)
-		knote_fdclose(filt, ev[0].ident);
-	if (filter_lookup(&filt, kq, EVFILT_WRITE) == 0)
-		knote_fdclose(filt, ev[0].ident);
-	if (filter_lookup(&filt, kq, EVFILT_SOCK) == 0)
-		knote_fdclose(filt, ev[0].ident);
-	if (filter_lookup(&filt, kq, EVFILT_VNODE) == 0)
-		knote_fdclose(filt, ev[0].ident);
+	for (int i = 0; i < 4; ++i)
+		if (filter_lookup(&filt, kq, ev[i].filter) == 0)
+			removed |= knote_fdclose(filt, ev[i].ident);
+	return removed;
 }
 
 // this function is too expensive for how often it can be called (which is every time an FD is closed).
@@ -328,7 +373,7 @@ kqueue_closed_fd(int fd)
 	errno = saved_errno;
 }
 
-static void
+static bool
 kqueue_socket_changed_cb(struct kqueue *kq, void *arg)
 {
 	struct filter *filt;
@@ -337,6 +382,7 @@ kqueue_socket_changed_cb(struct kqueue *kq, void *arg)
 	// every EVFILT_SOCK knote of the socket, the EV_UDATA_SPECIFIC ones too
 	if (filter_lookup(&filt, kq, EVFILT_SOCK) == 0)
 		knote_foreach_ident(filt, (uintptr_t) *(int *) arg, evfilt_sock_changed);
+	return false;
 }
 
 // Darling's libsystem_kernel calls this after connect() and shutdown() on socket fd, while EVFILT_SOCK knotes exist
@@ -355,7 +401,7 @@ kqueue_socket_changed(int fd)
 }
 
 #ifdef DARLING
-static void
+static bool
 kqueue_socket_unpark_cb(struct kqueue *kq, void *arg)
 {
 	struct filter *filt;
@@ -364,6 +410,7 @@ kqueue_socket_unpark_cb(struct kqueue *kq, void *arg)
 		knote_foreach_ident(filt, (uintptr_t) *(int *) arg, linux_socket_unpark);
 	if (filter_lookup(&filt, kq, EVFILT_WRITE) == 0)
 		knote_foreach_ident(filt, (uintptr_t) *(int *) arg, linux_socket_unpark);
+	return false;
 }
 
 // x86Sim: Darling's libsystem_kernel calls this after connect() and listen() on socket fd while knotes are parked
@@ -516,6 +563,9 @@ kqueue_impl(void)
         return (-1);
 
     kq->kq_ref = 1;
+#ifdef DARLING
+    kq->kq_close_notify = -1;
+#endif
 	tracing_mutex_init(&kq->kq_mtx, NULL);
     LIST_INIT(&kq->kq_tofree);
 

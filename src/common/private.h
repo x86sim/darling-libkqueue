@@ -18,6 +18,8 @@
 #define  _KQUEUE_PRIVATE_H
 
 #include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 // #include "config.h"
@@ -30,6 +32,11 @@
 struct kqueue;
 struct kevent64;
 struct kevent_qos_s;
+struct kevent_data_area {
+    uintptr_t base;
+    size_t remaining;
+    bool stack;
+};
 struct knote;
 struct map;
 struct eventfd;
@@ -194,6 +201,7 @@ struct filter {
     RB_HEAD(knt, knote) kf_knote;
     pthread_rwlock_t    kf_knote_mtx;
     struct kqueue      *kf_kqueue;
+    size_t             kf_knote_buffer_size; /* storage immediately after each knote */
 #if defined(FILTER_PLATFORM_SPECIFIC)
     FILTER_PLATFORM_SPECIFIC;
 #endif
@@ -215,6 +223,9 @@ struct kqueue {
     RB_ENTRY(kqueue) entries;
     LIST_HEAD(knt2free, knote) kq_tofree;
     unsigned int    kq_waiters; /* threads in kevent_wait(); protected by kq_mtx */
+#ifdef DARLING
+    int             kq_close_notify; /* nonblocking eventfd for implicit note deletions */
+#endif
 };
 
 struct kqueue_vtable {
@@ -250,7 +261,7 @@ struct kqueue_vtable {
     // Optional (may be NULL).
     int  (*kevent_wait_exit)(struct kqueue *, int, int);
     int  (*kevent_copyout_qos)(struct kqueue *, int, struct kevent64_s *, int,
-            struct kevent_qos_s *);
+            struct kevent_qos_s *, struct kevent_data_area *);
 };
 extern const struct kqueue_vtable kqops;
 
@@ -270,7 +281,7 @@ struct knote * knote_lookup(struct filter *, const struct kevent64_s *);
 /* EVFILT_SOCK (src/linux/socket.c): wakes a knote to look at its socket again */
 void evfilt_sock_changed(struct knote *);
 //DEADWOOD: struct knote * knote_get_by_data(struct filter *filt, intptr_t);
-struct knote * knote_new(void);
+struct knote * knote_new(const struct filter *);
 #define knote_retain(kn) atomic_inc(&kn->kn_ref)
 void knote_release(struct knote *);
 void knote_insert(struct filter *, struct knote *);
@@ -278,7 +289,7 @@ int  knote_delete(struct filter *, struct knote *);
 /* Deletes every knote of the filter, whose kqueue is being freed */
 void knote_delete_all(struct filter *);
 void knote_free_all_atfork(struct filter *);
-void knote_fdclose(struct filter *, uintptr_t);
+bool knote_fdclose(struct filter *, uintptr_t);
 void knote_foreach_ident(struct filter *, uintptr_t, void (*)(struct knote *));
 int  knote_init(void);
 int  knote_disable(struct filter *, struct knote *);
