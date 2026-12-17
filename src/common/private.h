@@ -96,6 +96,9 @@ struct eventfd {
 #define KNFL_LATE_EVENT      (0x20)  /* Deleted, but an event that took a message before is still to be delivered */
 #define KNFL_LATE_DELETE_ACK (0x40)  /* The deletion was reported as deferred (EINPROGRESS): the late event ends the knote */
 #define KNFL_PARKED          (0x80)  /* x86Sim: epoll entry left disarmed on a never-connected socket (linux/platform.c) */
+/* 0x100, 0x200: the timer filter's clock (linux/timer.c) */
+#define KNFL_REQVANISH       (0x400) /* x86Sim: added with EV_VANISHED; a close() of its descriptor detaches it (knote_fdclose) */
+#define KNFL_VANISHED        (0x800) /* x86Sim: detached: the filter no longer has it, and only an EV_DELETE ends it */
 
 /*
  * XNU's private socket filter (bsd/sys/event.h, PRIVATE), which the SDK's headers leave out
@@ -286,7 +289,7 @@ int  knote_delete(struct filter *, struct knote *);
 /* Deletes every knote of the filter, whose kqueue is being freed */
 void knote_delete_all(struct filter *);
 void knote_free_all_atfork(struct filter *);
-bool knote_delete_ident(struct filter *, uintptr_t);
+bool knote_fdclose(struct filter *, uintptr_t);
 void knote_foreach_ident(struct filter *, uintptr_t, void (*)(struct knote *));
 int  knote_init(void);
 int  knote_disable(struct filter *, struct knote *);

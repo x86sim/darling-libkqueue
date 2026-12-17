@@ -142,7 +142,8 @@ knote_delete(struct filter *filt, struct knote *kn)
     }
     pthread_rwlock_unlock(&filt->kf_knote_mtx);
 
-    filt->kn_delete(filt, kn); //XXX-FIXME check return value
+    if (!(kn->kn_flags & KNFL_VANISHED))  /* x86Sim: a vanished knote's filter part went at close() */
+        filt->kn_delete(filt, kn); //XXX-FIXME check return value
 
     kn->kn_flags |= KNFL_KNOTE_DELETED;
 
@@ -210,7 +211,7 @@ knote_lookup(struct filter *filt, const struct kevent64_s *kev)
     return (ent);
 }
 
-/* Calls fn on every registration of ident in this filter, whatever its udata (fn may not delete it) */
+/* Calls fn on every registration of ident in this filter, whatever its udata, but a vanished one (fn may not delete it) */
 void
 knote_foreach_ident(struct filter *filt, uintptr_t ident, void (*fn)(struct knote *))
 {
@@ -224,13 +225,21 @@ knote_foreach_ident(struct filter *filt, uintptr_t ident, void (*fn)(struct knot
     pthread_rwlock_rdlock(&filt->kf_knote_mtx);
     for (kn = RB_NFIND(knt, &filt->kf_knote, &query); kn != NULL && kn->kev.ident == ident;
             kn = RB_NEXT(knt, &filt->kf_knote, kn))
-        fn(kn);
+        if (!(kn->kn_flags & KNFL_VANISHED))
+            fn(kn);
     pthread_rwlock_unlock(&filt->kf_knote_mtx);
 }
 
-/* Delete every registration of ident in this filter, whatever its udata */
+/*
+ * x86Sim: what close() does to every registration of ident in this filter, whatever its udata (XNU's knote_fdclose):
+ * deletes it, or, for one added with EV_VANISHED, detaches it from the filter and leaves it to its owner's EV_DELETE.
+ * libdispatch adds its read, write, socket and vnode sources so, and defers a cancelled source's EV_DELETE|EV_ENABLE
+ * to its thread's next kevent call, which comes after the cancel handler closed the descriptor: with the knote deleted
+ * at close() that EV_DELETE failed with ENOENT ("BUG in libdispatch client: kevent delete", geod, cloudd, every
+ * Network.framework connection). XNU also delivers an EV_VANISHED event if the knote is enabled; that is not done here.
+ */
 bool
-knote_delete_ident(struct filter *filt, uintptr_t ident)
+knote_fdclose(struct filter *filt, uintptr_t ident)
 {
     struct knote query;
     struct knote *kn;
@@ -241,15 +250,20 @@ knote_delete_ident(struct filter *filt, uintptr_t ident)
     query.kev.filter = filt->kf_id;
 
     for (;;) {
-        /* The plain registration sorts first, so this finds the lowest
-         * knote for ident if there is any. */
+        /* The plain registration sorts first; a vanished one stays until its owner deletes it */
         pthread_rwlock_rdlock(&filt->kf_knote_mtx);
-        kn = RB_NFIND(knt, &filt->kf_knote, &query);
+        for (kn = RB_NFIND(knt, &filt->kf_knote, &query); kn != NULL && kn->kev.ident == ident;
+                kn = RB_NEXT(knt, &filt->kf_knote, kn))
+            if (!(kn->kn_flags & KNFL_VANISHED))
+                break;
         pthread_rwlock_unlock(&filt->kf_knote_mtx);
 
         if (kn == NULL || kn->kev.ident != ident)
             break;
-        if (knote_delete(filt, kn) < 0)
+        if (kn->kn_flags & KNFL_REQVANISH) {
+            filt->kn_delete(filt, kn);
+            kn->kn_flags |= KNFL_VANISHED;
+        } else if (knote_delete(filt, kn) < 0)
             break;
         removed = true;
     }

@@ -319,7 +319,7 @@ kqueue_closed_fd_cb(struct kqueue *kq, void *arg)
 	struct filter *filt;
 	for (int i = 0; i < 4; ++i)
 		if (filter_lookup(&filt, kq, ev[i].filter) == 0)
-			removed |= knote_delete_ident(filt, ev[i].ident);
+			removed |= knote_fdclose(filt, ev[i].ident);
 	return removed;
 }
 
