@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
 #include <stdint.h>
@@ -36,12 +37,13 @@
 #include "private.h"
 
 /*
- * Messages are received together with the event (MACH_RCV_MSG in fflags) into this
- * per-knote buffer, like XNU receives into a workqueue thread's stack. It used to be
- * 64 bytes, so anything bigger came back as MACH_RCV_TOO_LARGE and had to be received
- * again by the caller (x86Sim). kn_extra_buffer points to it; it is freed with the knote.
+ * Messages are received with the event (MACH_RCV_MSG in fflags) into the receive area of the kevent_qos caller when
+ * it gives one (as XNU does), else into the caller's own buffer (ext[0], ext[1]). x86Sim: with neither, into the
+ * knote's own buffer (kn_mp.buffer, this size: the space XNU reserves for workqueue kevent data) rather than leaving
+ * the message queued: x86Sim's workqueue and workloops (libsystem_kernel's kevent_qos.c) pass no receive area, and
+ * every message would otherwise come back as MACH_RCV_TOO_LARGE and cost the receiver another mach_msg().
  */
-#define MACHPORT_RECEIVE_BUFFER_SIZE (16 * 1024)
+enum { MACHPORT_DEFAULT_BUFFER_SIZE = 32 * 1024 };
 
 /*
  * EVFILT_MACHPORT knotes are backed by a kqueue channel (kqchan) to darlingserver,
@@ -79,7 +81,7 @@ struct linux_machport_event {
     uint16_t flags;
     uint32_t fflags;
     int64_t data;
-    uint64_t ext[2];
+    uint64_t ext[4];
     int consumed; /* the event took a message off the port */
 };
 
@@ -120,7 +122,7 @@ mp_event_consumed(const struct knote *kn, uint32_t fflags)
 }
 
 static void
-mp_push_event(struct knote *kn, uint16_t flags, uint32_t fflags, int64_t data, const uint64_t ext[2])
+mp_push_event(struct knote *kn, uint16_t flags, uint32_t fflags, int64_t data, const uint64_t ext[4])
 {
     struct linux_machport_event *ev = malloc(sizeof(*ev));
 
@@ -133,8 +135,7 @@ mp_push_event(struct knote *kn, uint16_t flags, uint32_t fflags, int64_t data, c
     ev->flags = flags;
     ev->fflags = fflags;
     ev->data = data;
-    ev->ext[0] = ext[0];
-    ev->ext[1] = ext[1];
+    memcpy(ev->ext, ext, sizeof(ev->ext));
     ev->consumed = mp_event_consumed(kn, fflags);
 
     *kn->kn_mp.pending_tail = ev;
@@ -173,7 +174,8 @@ mp_drop_unconsumed_events(struct knote *kn)
 }
 
 static void
-mp_apply(struct kevent64_s *dst, uint16_t flags, uint32_t fflags, int64_t data, const uint64_t ext[2])
+mp_apply(struct kevent64_s *dst, struct kevent_qos_s *qos, uint16_t flags,
+        uint32_t fflags, int64_t data, const uint64_t ext[4])
 {
     if (flags != 0)
         dst->flags = flags;
@@ -181,6 +183,11 @@ mp_apply(struct kevent64_s *dst, uint16_t flags, uint32_t fflags, int64_t data, 
     dst->ext[0] = ext[0];
     dst->ext[1] = ext[1];
     dst->fflags = fflags;
+    if (qos) {
+        if (fflags == MACH_MSG_SUCCESS)
+            qos->ext[2] = ext[2];
+        qos->ext[3] = ext[3];
+    }
 }
 
 /* Makes the waiting threads look at the knotes that have events outside of their sockets. */
@@ -216,8 +223,8 @@ mp_handle_server_message(struct knote *kn, const union mp_message *msg, ssize_t 
                     kn->kn_mp.flags |= MP_PENDING_READ;
                     break;
                 case dserver_kqchan_mach_port_event_processed: {
-                    uint64_t ext[2] = { msg->event.kev.ext[0], msg->event.kev.ext[1] };
-                    mp_push_event(kn, msg->event.kev.flags, msg->event.kev.fflags, msg->event.kev.data, ext);
+                    mp_push_event(kn, msg->event.kev.flags, msg->event.kev.fflags,
+                        msg->event.kev.data, msg->event.kev.ext);
                     if (msg->event.flags & DSERVER_KQCHAN_MACH_PORT_MORE)
                         kn->kn_mp.flags |= MP_MORE;
                 } break;
@@ -297,8 +304,8 @@ mp_send_arm(struct knote *kn)
     call.header.pid = getpid();
     call.header.tid = THREAD_ID;
     call.shared_state = (uint64_t) (uintptr_t) &kn->kn_mp.armed;
-    call.default_buffer = (uint64_t) (uintptr_t) kn->kn_extra_buffer;
-    call.default_buffer_size = MACHPORT_RECEIVE_BUFFER_SIZE;
+    call.default_buffer = (uint64_t) (uintptr_t) kn->kn_mp.buffer;
+    call.default_buffer_size = MACHPORT_DEFAULT_BUFFER_SIZE;
 
     if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0) {
         dbg_printf("machport: sending arm failed: %d (%s)", errno, strerror(errno));
@@ -350,18 +357,28 @@ mp_waiter_get(void)
  * that thread makes no other server calls until it has stopped waiting, changed the knote's `armed`
  * value, and collected the events that the server started to process for it.
  */
+static bool
+mp_uses_data_area(uint32_t fflags, uint64_t buffer_size)
+{
+    return (fflags & MACH_RCV_MSG) != 0 && buffer_size == 0;
+}
+
 static void
 mp_arm(struct knote *kn)
 {
     struct linux_machport_waiter *waiter = LIST_FIRST(&kn->kn_kq->kq_mp_waiters);
 
-    if (!(kn->kn_mp.flags & MP_ARMED_ONCE) || !mp_enabled(kn) || waiter == NULL)
+    if (!(kn->kn_mp.flags & MP_ARMED_ONCE) || !mp_enabled(kn))
         return;
 
-    if (++kn->kn_mp.arming == 0)
-        kn->kn_mp.arming = 1;
-    __atomic_store_n(&kn->kn_mp.thread, waiter->tid, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&kn->kn_mp.armed, kn->kn_mp.arming, __ATOMIC_SEQ_CST);
+    /* x86Sim: armed also for a knote that receives into a data area: an event the server processes inline goes
+     * into the knote's buffer (the receiver's remaining area is only known at copyout) */
+    if (waiter != NULL) {
+        if (++kn->kn_mp.arming == 0)
+            kn->kn_mp.arming = 1;
+        __atomic_store_n(&kn->kn_mp.thread, waiter->tid, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&kn->kn_mp.armed, kn->kn_mp.arming, __ATOMIC_SEQ_CST);
+    }
     mp_check_wanted(kn);
 
     if (kn->kn_mp.flags & MP_MORE)
@@ -382,22 +399,30 @@ mp_has_work(const struct knote *kn)
 
 /* Reads the event with a round trip; used when the server did not process the knote. */
 static int
-mp_read(struct kevent64_s *dst, struct knote *kn)
+mp_read(struct kevent64_s *dst, struct knote *kn, struct kevent_qos_s *qos,
+        struct kevent_data_area *data)
 {
+    bool use_area = data && mp_uses_data_area(kn->kev.fflags, kn->kev.ext[1]);
+    bool stack = use_area && data->stack;
     dserver_kqchan_call_mach_port_read_t call;
     dserver_kqchan_reply_mach_port_read_t reply;
 
-    call.header.number = dserver_kqchan_msgnum_mach_port_read;
+    call.header.number = stack ? dserver_kqchan_msgnum_mach_port_read_stack : dserver_kqchan_msgnum_mach_port_read;
     call.header.pid = getpid();
     call.header.tid = THREAD_ID;
-    call.default_buffer = (uint64_t) (uintptr_t) kn->kn_extra_buffer;
-    call.default_buffer_size = MACHPORT_RECEIVE_BUFFER_SIZE;
+    call.default_buffer = use_area ? data->base : (uint64_t) (uintptr_t) kn->kn_mp.buffer;
+    call.default_buffer_size = use_area ? data->remaining : MACHPORT_DEFAULT_BUFFER_SIZE;
+    if (call.default_buffer_size > UINT32_MAX) {
+        if (stack)
+            call.default_buffer += call.default_buffer_size - UINT32_MAX;
+        call.default_buffer_size = UINT32_MAX;
+    }
     if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0) {
         dbg_printf("evfilt_machport_copyout() sending request failed: %d (%s)", errno, strerror(errno));
         return (-1);
     }
 
-    if (mp_wait_reply(kn, dserver_kqchan_msgnum_mach_port_read, &reply, sizeof(reply)) < 0) {
+    if (mp_wait_reply(kn, call.header.number, &reply, sizeof(reply)) < 0) {
         dbg_puts("evfilt_machport_copyout() reading reply failed");
         return (-1);
     }
@@ -417,19 +442,29 @@ mp_read(struct kevent64_s *dst, struct knote *kn)
         return (-1);
     }
 
-    {
-        uint64_t ext[2] = { reply.kev.ext[0], reply.kev.ext[1] };
-        mp_apply(dst, reply.kev.flags, reply.kev.fflags, reply.kev.data, ext);
-    }
+    mp_apply(dst, qos, reply.kev.flags, reply.kev.fflags, reply.kev.data, reply.kev.ext);
 
-    // TODO: we need to properly support kevent_qos with regards to the data_out argument;
-    //       this is what's supposed to be passed in as the default buffer, not a buffer of our own.
+    // A too-large result reports the required sizes without using the area.
+    if (use_area && reply.kev.fflags != MACH_RCV_TOO_LARGE &&
+            reply.kev.ext[1] <= call.default_buffer_size &&
+            reply.kev.ext[3] <= call.default_buffer_size - reply.kev.ext[1]) {
+        uint64_t used = reply.kev.ext[1] + reply.kev.ext[3];
+        uint64_t expected = call.default_buffer;
+        if (stack)
+            expected += call.default_buffer_size - used;
+        if (reply.kev.ext[0] == expected) {
+            if (!stack)
+                data->base += used;
+            data->remaining -= used;
+        }
+    }
 
     return (0);
 }
 
 int
-evfilt_machport_copyout(struct kevent64_s *dst, struct knote *kn, void *ptr)
+linux_machport_copyout_qos(struct kevent64_s *dst, struct knote *kn, void *ptr,
+        struct kevent_qos_s *qos, struct kevent_data_area *data)
 {
     struct epoll_event * const ev = (struct epoll_event *) ptr;
     struct linux_machport_event *pending;
@@ -473,7 +508,7 @@ evfilt_machport_copyout(struct kevent64_s *dst, struct knote *kn, void *ptr)
                 free(older);
             }
         }
-        mp_apply(dst, pending->flags, pending->fflags, pending->data, pending->ext);
+        mp_apply(dst, qos, pending->flags, pending->fflags, pending->data, pending->ext);
         free(pending);
         if (kn->kn_flags & KNFL_LATE_DELETE_ACK)
             dst->flags |= EV_DISPATCH2 | EV_ONESHOT | EV_DELETE;
@@ -482,11 +517,17 @@ evfilt_machport_copyout(struct kevent64_s *dst, struct knote *kn, void *ptr)
 
     if ((kn->kn_mp.flags & MP_PENDING_READ) && !(kn->kn_flags & KNFL_KNOTE_DELETED)) {
         kn->kn_mp.flags &= ~MP_PENDING_READ;
-        return (mp_read(dst, kn));
+        return (mp_read(dst, kn, qos, data));
     }
 
     dst->filter = EVFILT_DROP;
     return (0);
+}
+
+static int
+evfilt_machport_copyout(struct kevent64_s *dst, struct knote *kn, void *ptr)
+{
+    return linux_machport_copyout_qos(dst, kn, ptr, NULL, NULL);
 }
 
 /* The eventfd that wakes waiters for events kept outside of the channel sockets (see mp_wake_raise()). */
@@ -541,13 +582,10 @@ evfilt_machport_knote_create(struct filter *filt, struct knote *kn)
 
     memset(&kn->kn_mp, 0, sizeof(kn->kn_mp));
     kn->kn_mp.pending_tail = &kn->kn_mp.pending;
-
-    /* x86Sim: the knote's receive buffer is allocated (freed with the knote: an event's message may still be read from it) */
-    if (kn->kn_extra_buffer == NULL) {
-        kn->kn_extra_buffer = malloc(MACHPORT_RECEIVE_BUFFER_SIZE);
-        if (kn->kn_extra_buffer == NULL)
-            return (-1);
-    }
+    /* x86Sim: freed with the knote (an event's message may still be read from it), or retired (mp_retire_buffer) */
+    kn->kn_mp.buffer = malloc(MACHPORT_DEFAULT_BUFFER_SIZE);
+    if (kn->kn_mp.buffer == NULL)
+        return (-1);
 
 	int status = _dserver_rpc_kqchan_mach_port_open_4libkqueue(port, (void*)kn->kev.ext[0], kn->kev.ext[1], kn->kev.fflags, &kn->kdata.kn_dupfd);
 	if (status < 0) {
@@ -584,6 +622,8 @@ evfilt_machport_knote_modify(struct filter *filt, struct knote *kn,
 {
 	dserver_kqchan_call_mach_port_modify_t call;
 	dserver_kqchan_reply_mach_port_modify_t reply = {0};
+	bool used_area = mp_uses_data_area(kn->kev.fflags, kn->kev.ext[1]);
+	bool use_area = mp_uses_data_area(kev->fflags, kev->ext[1]);
 	int rv;
 
 	call.header.number = dserver_kqchan_msgnum_mach_port_modify;
@@ -593,33 +633,44 @@ evfilt_machport_knote_modify(struct filter *filt, struct knote *kn,
 	call.receive_buffer_size = kev->ext[1];
 	call.saved_filter_flags = kev->fflags;
 
+	/* Stop inline receives before the server starts using the new options. */
+	if (use_area && !used_area)
+		mp_disarm(kn);
+
 	rv = send(kn->kdata.kn_dupfd, &call, sizeof(call), 0);
 	if (rv < 0) {
 		dbg_printf("evfilt_machport_knote_modify send failed: %d (%s)", errno, strerror(errno));
-		return -1;
+		goto failed;
 	}
 
 	if (mp_wait_reply(kn, dserver_kqchan_msgnum_mach_port_modify, &reply, sizeof(reply)) < 0) {
 		dbg_puts("evfilt_machport_knote_modify invalid reply");
-		return -1;
+		goto failed;
 	}
 
 	if (reply.header.code != 0) {
 		// FIXME: same as in copyout: Linux code but Darwin strerror
 		dbg_printf("evfilt_machport_knote_modify call failed: %d (%s)", -reply.header.code, strerror(-reply.header.code));
-		return -1;
+		goto failed;
 	}
 
 	/* what the events we deliver from now on are interpreted against */
 	kn->kev.fflags = kev->fflags;
 	kn->kev.ext[0] = kev->ext[0];
 	kn->kev.ext[1] = kev->ext[1];
+	if (used_area && !use_area)
+		mp_arm(kn);
 
 	/* events received while waiting for the reply are no longer in the socket */
 	if (mp_has_work(kn) && mp_enabled(kn))
 		mp_wake_raise(kn->kn_kq);
 
-    return 0;
+	return 0;
+
+failed:
+	if (use_area && !used_area)
+		mp_arm(kn);
+	return -1;
 }
 
 static void
@@ -852,11 +903,11 @@ linux_machport_deliverable(struct knote *kn)
 }
 
 /*
- * x86Sim (x86sim#375): the last event of a deleted knote carries its message in the knote's receive buffer (ext[0]),
- * but the knote, and the buffer with it, was freed at the end of the kevent call that copied the event out. Whoever
- * got the event read the message later (a workloop thread, kevent_qos.c): chronod crashed reading a header from a
- * buffer libmalloc had unmapped. On XNU the message is in the receiving thread's own data area. Such buffers are kept
- * here until MP_RETIRED later ones have come; the receiver is long done with the message by then.
+ * x86Sim (x86sim#375): the last event of a deleted knote carries its message in the knote's buffer (ext[0]), but the
+ * knote, and the buffer with it, was freed at the end of the kevent call that copied the event out. Whoever got the
+ * event read the message later (a workloop thread, kevent_qos.c): chronod crashed reading a header from a buffer
+ * libmalloc had unmapped. On XNU the message is in the receiving thread's own data area. Such buffers are kept here
+ * until MP_RETIRED later ones have come; the receiver is long done with the message by then.
  */
 #define MP_RETIRED 64
 static void *mp_retired[MP_RETIRED];
@@ -867,8 +918,8 @@ mp_retire_buffer(struct knote *kn)
 {
     unsigned int i = __atomic_fetch_add(&mp_retired_next, 1, __ATOMIC_RELAXED) % MP_RETIRED;
 
-    free(__atomic_exchange_n(&mp_retired[i], kn->kn_extra_buffer, __ATOMIC_ACQ_REL));
-    kn->kn_extra_buffer = NULL;
+    free(__atomic_exchange_n(&mp_retired[i], kn->kn_mp.buffer, __ATOMIC_ACQ_REL));
+    kn->kn_mp.buffer = NULL;
 }
 
 void
@@ -891,11 +942,9 @@ linux_machport_after_copyout(struct kqueue *kq)
     struct knote *kn;
     int wake = 0;
 
-    /* if other threads still wait, they look at the knotes that are still active */
-    if (LIST_EMPTY(&kq->kq_mp_waiters))
-        return;
+    /* Publish queued messages to poll/epoll even between kevent calls. */
     LIST_FOREACH(kn, &kq->kq_machports, kn_mp.entries) {
-        if (kn->kn_mp.flags & MP_MORE) {
+        if ((kn->kn_mp.flags & MP_MORE) && mp_enabled(kn)) {
             mp_arm(kn);
             wake |= mp_has_work(kn);
         }
