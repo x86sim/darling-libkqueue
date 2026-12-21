@@ -349,14 +349,9 @@ err_path:
             if (eventlist != src)
                 memcpy(eventlist, src, sizeof(*src));
             eventlist->data = status;
-#ifdef DARLING
-            /* x86Sim (fileproviderd vnode): XNU's kevent_register keeps the change's flags and adds EV_ERROR.
-               With EV_ERROR alone libdispatch could not tell an EV_ADD/EV_DELETE error from one on a live knote
-               ("kevent vnode monitor") and skipped its EV_DELETE special cases. */
-            eventlist->flags = src->flags | EV_ERROR;
-#else
-            eventlist->flags = EV_ERROR;
-#endif
+            /* Preserve the operation in its receipt so callers can tell
+             * which change failed. System flags are supplied by kqueue. */
+            eventlist->flags = (eventlist->flags & ~EV_SYSFLAGS) | EV_ERROR;
 #ifdef DARLING
             if (event_qos) {
                 event_qos[nret].qos = qos;
