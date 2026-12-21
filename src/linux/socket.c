@@ -258,7 +258,7 @@ evfilt_sock_knote_create(struct filter *filt, struct knote *kn)
     }
 
     memset(sk, 0, sizeof(*sk));
-    sk->efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    sk->efd = kq_internal_fd(eventfd(0, EFD_NONBLOCK));
     if (sk->efd < 0) {
         ret = -errno;
         _socket_watch_4libkqueue(kn->kev.ident, -1);

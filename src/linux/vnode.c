@@ -106,14 +106,13 @@ vn_data(struct filter *filt)
         errno = ENOMEM;
         return (NULL);
     }
-    d->ifd = inotify_init();
+    d->ifd = kq_internal_fd(inotify_init1(IN_NONBLOCK));
     if (d->ifd < 0) {
         e = errno;
         free(d);
         errno = e;
         return (NULL);
     }
-    (void) fcntl(d->ifd, F_SETFL, O_NONBLOCK);
     d->sentinel.kev.filter = EVFILT_VNODE;
     d->sentinel.kn_kq = filt->kf_kqueue;
     d->sentinel.kdata.kn_eventfd = -1;
@@ -349,7 +348,7 @@ evfilt_vnode_knote_create(struct filter *filt, struct knote *kn)
         dbg_printf("inotify_add_watch(2): %ld", wd);
         return (-vn_errno(wd));
     }
-    kn->kdata.kn_eventfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    kn->kdata.kn_eventfd = kq_internal_fd(eventfd(0, EFD_NONBLOCK));
     if (kn->kdata.kn_eventfd < 0) {
         e = errno;
         kn->kdata.kn_eventfd = -1;
@@ -520,15 +519,11 @@ add_watch(struct filter *filt, struct knote *kn)
         mask |= IN_ONESHOT;
 
     /* Create an inotify descriptor */
-    ifd = inotify_init();
+    ifd = kq_internal_fd(inotify_init1(IN_NONBLOCK));
     if (ifd < 0) {
-        dbg_perror("inotify_init(2)");
+        dbg_perror("inotify_init1(2)");
         return (-1);
     }
-#ifdef DARLING
-    /* x86Sim: non-blocking, so a copyout with nothing left to read can't hang the kevent caller */
-    (void) fcntl(ifd, F_SETFL, O_NONBLOCK);
-#endif
 
     /* Add the watch */
     dbg_printf("inotify_add_watch(2); inofd=%d, %s, path=%s", 
