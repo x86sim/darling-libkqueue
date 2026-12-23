@@ -93,6 +93,8 @@ static void kqueue_free(struct kqueue *kq)
     frees++;
 }
 void kqueue_delref(struct kqueue *);
+/* x86Sim: knotes parked on a never-connected socket (linux/platform.c); none here */
+static void linux_socket_unparked(struct knote *kn) {}
 
 /* what proc knote creation takes from darlingserver */
 static int _dserver_rpc_kqchan_proc_open_4libkqueue(uintptr_t pid, unsigned int fflags, int *fd)

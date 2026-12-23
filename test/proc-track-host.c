@@ -17,6 +17,7 @@
 #include <sys/eventfd.h>
 #include <sys/queue.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "tree.h"
 
@@ -39,7 +40,9 @@
 #define EVFILT_READ (-1)
 #define EVFILT_WRITE (-2)
 #define EVFILT_PROC (-5)
+#define EVFILT_TIMER (-7)
 #define EVFILT_MACHPORT (-8)
+#define EVFILT_SOCK (-13)
 #define EVFILT_MEMORYSTATUS (-14)
 #define EVFILT_DROP (-100)
 #define EVFILT_DROP_POSTPROCESS (-101)
@@ -52,6 +55,8 @@
 #define KNFL_KNOTE_DELETED 0x10
 #define KNFL_LATE_EVENT 0x20
 #define KNFL_LATE_DELETE_ACK 0x40
+#define KNFL_REQVANISH 0x400
+#define KNFL_VANISHED 0x800
 #define THREAD_ID 0
 
 struct kevent64_s {
