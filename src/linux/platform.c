@@ -224,9 +224,17 @@ linux_kevent_wait(
 
 	epevt = epevt_get();
     dbg_puts("waiting for events");
+#ifdef DARLING
+    const unsigned long handlers = _signal_handlers_run_4libkqueue();
+#endif
 restart:
     nret = epoll_wait(kqueue_epfd(kq), &epevt[0], nevents, timeout);
     if (nret < 0) {
+#ifdef DARLING
+        /* a handler of the program ran: XNU's kevent() returns EINTR. Other signals are Darling's own. */
+        if (errno == EINTR && _signal_handlers_run_4libkqueue() != handlers)
+            return (-1);
+#endif
         if (errno == EINTR) // only happens when ptrace() is called
            goto restart;
         dbg_perror("epoll_wait");

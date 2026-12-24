@@ -490,6 +490,7 @@ kevent64_qos_data_impl(int kqfd, const struct kevent64_s *changelist, int nchang
     struct timespec timeout_zero = { 0, 0 };
     int rv = 0;
     int ret = 0;
+    int wait_errno = 0;
 #ifndef NDEBUG
     static unsigned int _kevent_counter = 0;
     unsigned int myid = 0;
@@ -568,6 +569,8 @@ again:
         kqueue_unlock(kq);
 
         rv = kqops.kevent_wait(kq, nevents, wait_ts);
+        if (rv < 0)
+            wait_errno = errno;
         dbg_printf("kqops.kevent_wait returned %d", rv);
 
         kqueue_lock(kq);
@@ -631,6 +634,8 @@ out:
 
     if (rv >= 0 && data_available != NULL)
         *data_available = data.remaining;
+    if (wait_errno != 0)
+        errno = wait_errno;
     return (rv < 0) ? rv : ret;
 }
 
