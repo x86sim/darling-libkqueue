@@ -88,6 +88,7 @@ int
 evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 {
     struct epoll_event * const ev = (struct epoll_event *) ptr;
+    struct stat sb;
 
     epoll_event_dump(ev);
 #ifdef DARLING
@@ -125,9 +126,20 @@ evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
         dst->flags |= EV_EOF;
 #endif
     dst->fflags = linux_socket_eof_error(src, ev->events);
-          
+
     /* On return, data contains the space remaining in the write buffer. */
     dst->data = write_space_avail(dst->ident);
+
+    if (src->kn_flags & KNFL_SOCKET) {
+        /* a pending socket error would be consumed by looking */
+        if (!(dst->flags & EV_EOF) && !(ev->events & EPOLLERR) && _socket_write_closed_4libkqueue(src->kdata.kn_dupfd))
+            dst->flags |= EV_EOF;
+    } else if ((ev->events & EPOLLERR) && fstat(dst->ident, &sb) == 0 && S_ISFIFO(sb.st_mode)) {
+        /* the pipe's last reader is gone */
+        dst->flags |= EV_EOF;
+        dst->fflags = 0;
+        dst->data = 0;
+    }
 
     return (0);
 }
@@ -173,6 +185,7 @@ evfilt_socket_knote_create(struct filter *filt, struct knote *kn)
 
 	if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
 		dbg_printf("epoll_ctl(2): %s", strerror(errno));
+		(void) __close_for_kqueue(kn->kdata.kn_dupfd);
 		return (-1);
 	}
     return 0;
@@ -225,10 +238,8 @@ evfilt_socket_knote_delete(struct filter *filt, struct knote *kn)
         return (0);
     }
     else {
-        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0) {
+        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0)
             dbg_perror("epoll_ctl(2)");
-            return (-1);
-        }
         (void) __close_for_kqueue(kn->kdata.kn_dupfd);
         kn->kdata.kn_dupfd = -1;
 		return 0;

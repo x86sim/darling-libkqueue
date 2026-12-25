@@ -207,11 +207,14 @@ kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src, int32_t q
                 kn->kn_flags |= KNFL_REQVANISH;
             kn->kev.flags &= ~EV_VANISHED;
 
-            // a filter can name the error, as -errno; any other failure is EBADF
+            // a filter can name the error, as -errno (ours) or in errno (upstream's); any other failure is EBADF
+            errno = 0;
             int created = filt->kn_create(filt, kn);
             if (created < 0) {
+                // keep the filter's own reason (a process that does not exist is ESRCH, which callers expect)
+                int create_errno = created < -1 ? -created : errno != 0 ? errno : EBADF;
                 knote_release(kn);
-                errno = created < -1 ? -created : EBADF;
+                errno = create_errno;
                 return (-1);
             } 
             knote_insert(filt, kn);
