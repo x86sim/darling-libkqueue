@@ -288,20 +288,52 @@ kevent_copyin_one_qos(struct kqueue *kq, const struct kevent64_s *src, int32_t q
             kn->kev.qos = qos;
         kn->kev.flags &= ~EV_DISABLE;
         dbg_printf("kn_modify (timer re-arm) returned %d", rv);
-    } else if (src->flags & EV_DISABLE) {
-        kn->kev.flags |= EV_DISABLE;
-        rv = filt->kn_disable(filt, kn);
-        dbg_printf("kn_disable returned %d", rv);
-    } else if (src->flags & EV_ENABLE) {
-        kn->kev.flags &= ~EV_DISABLE;
-        rv = filt->kn_enable(filt, kn);
-        dbg_printf("kn_enable returned %d", rv);
-    } else if (src->flags & EV_ADD || src->flags == 0 || src->flags & EV_RECEIPT) {
-        kn->kev.udata = src->udata;
-        rv = filt->kn_modify(filt, kn, src);
-        if ((src->flags & EV_ADD) && qos)
-            kn->kev.qos = qos;
-        dbg_printf("kn_modify returned %d", rv);
+    } else {
+        int was_disabled = kn->kev.flags & EV_DISABLE;
+
+        /*
+         * EV_ADD on an existing knote takes the new registration's fflags, data and udata (XNU's kevent_register
+         * calls the filter's f_touch and stores the udata, upstream libkqueue's kn_modify does both), also when
+         * EV_ENABLE or EV_DISABLE come with it. Only enabling it left the old fflags in place: a proc knote updated
+         * with EV_ADD|EV_ENABLE went on reporting the old events (upstream's test/proc-track-host.c).
+         */
+        if (src->flags & EV_ADD) {
+            kn->kev.udata = src->udata;
+            rv = filt->kn_modify(filt, kn, src);
+            dbg_printf("kn_modify returned %d", rv);
+            if (rv < 0)
+                return (rv);
+            if (qos)
+                kn->kev.qos = qos;
+            /* a filter's update may copy the flags: the state stays what it was until the change below */
+            if (was_disabled)
+                kn->kev.flags |= EV_DISABLE;
+            else
+                kn->kev.flags &= ~EV_DISABLE;
+        }
+
+        if (src->flags & EV_DISABLE) {
+            /* as XNU: a knote that is disabled already is left as it is */
+            kn->kev.flags |= EV_DISABLE;
+            if (!was_disabled)
+                rv = filt->kn_disable(filt, kn);
+            dbg_printf("kn_disable returned %d", rv);
+        } else if (src->flags & EV_ENABLE) {
+            kn->kev.flags &= ~EV_DISABLE;
+            rv = filt->kn_enable(filt, kn);
+            dbg_printf("kn_enable returned %d", rv);
+        } else if (src->flags & EV_ADD) {
+            /* adding enables the event unless EV_DISABLE comes with it (kqueue(2) on macOS) */
+            if (was_disabled) {
+                kn->kev.flags &= ~EV_DISABLE;
+                rv = filt->kn_enable(filt, kn);
+                dbg_printf("kn_enable returned %d", rv);
+            }
+        } else if (src->flags == 0 || src->flags & EV_RECEIPT) {
+            kn->kev.udata = src->udata;
+            rv = filt->kn_modify(filt, kn, src);
+            dbg_printf("kn_modify returned %d", rv);
+        }
     }
 
     return (rv);
