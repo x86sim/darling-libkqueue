@@ -30,8 +30,11 @@ cut_function "$src/linux/platform.c" linux_kqueue_init 'static int' > "$work/ini
 {
     cut_function "$src/linux/read.c" evfilt_read_knote_delete int
     cut_function "$src/linux/write.c" evfilt_socket_knote_delete int
-    cut_function "$src/linux/vnode.c" close_instance 'static void'
-    cut_function "$src/linux/vnode.c" evfilt_vnode_destroy 'static void'
+    # the shared inotify instance (under DARLING, x86Sim's own vnode filter comes first in the file)
+    sed -n '/^#else \/\* !DARLING \*\//,$p' "$src/linux/vnode.c" | grep -q . &&
+        sed -n '/^#else \/\* !DARLING \*\//,$p' "$src/linux/vnode.c" > "$work/vnode.c" || cp "$src/linux/vnode.c" "$work/vnode.c"
+    cut_function "$work/vnode.c" close_instance 'static void'
+    cut_function "$work/vnode.c" evfilt_vnode_destroy 'static void'
     cut_function "$src/linux/user.c" linux_evfilt_user_knote_delete int
     cut_function "$src/linux/read.c" evfilt_read_knote_create int
     cut_function "$src/linux/write.c" evfilt_socket_knote_create int
