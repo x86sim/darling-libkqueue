@@ -90,7 +90,6 @@ evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
     struct epoll_event * const ev = (struct epoll_event *) ptr;
     struct stat sb;
 
-    epoll_event_dump(ev);
 #ifdef DARLING
     /* x86Sim: Linux reports a stream socket that was never connected as writable and hung up (TCP_CLOSE); XNU's
      * sowriteable() is false for it (PR_CONNREQUIRED, not connected, no error). Network.framework took that EV_EOF as
