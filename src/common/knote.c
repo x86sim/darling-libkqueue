@@ -173,12 +173,19 @@ knote_free_all_atfork(struct filter *filt)
                    filt->kf_id == EVFILT_MACHPORT ||
                    filt->kf_id == EVFILT_PROC ||
                    filt->kf_id == EVFILT_USER ||
-                   filt->kf_id == EVFILT_SIGNAL ||
-                   filt->kf_id == EVFILT_VNODE) {
+                   filt->kf_id == EVFILT_SIGNAL
+#ifdef DARLING
+                   || filt->kf_id == EVFILT_VNODE
+#endif
+                   ) {
             /* kdata is one union shared by every filter above (eventfd,
-             * dupfd, signalfd; EVFILT_VNODE has no descriptor per knote). Only created knotes are in the
-             * tree, and every create/delete path leaves a valid fd or -1,
-             * so descriptor 0 is a real descriptor to close. */
+             * dupfd, signalfd; on DARLING, x86Sim's EVFILT_VNODE also holds a
+             * per-knote eventfd in kdata.kn_eventfd that linux_vnode_atfork()
+             * expects closed here, whereas upstream's !DARLING EVFILT_VNODE has
+             * no per-knote descriptor and leaves kdata 0). Only created knotes
+             * are in the tree, and every create/delete path of these filters
+             * leaves a valid fd or -1, so descriptor 0 is a real descriptor to
+             * close. */
             if (kn->kdata.kn_dupfd >= 0) {
                 (void) __close_for_kqueue(kn->kdata.kn_dupfd);
                 kn->kdata.kn_dupfd = -1;
