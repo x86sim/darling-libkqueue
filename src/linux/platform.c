@@ -192,7 +192,7 @@ linux_kevent_wait_hires(
     if (n < 0) {
         if (errno == EINTR) {
             dbg_puts("signal caught");
-            return (-1);
+            return (0);
         }
         dbg_perror("ppoll(2) or pselect(2)");
         return (-1);
@@ -250,7 +250,6 @@ linux_kevent_wait(
 #ifdef DARLING
     const unsigned long handlers = _signal_handlers_run_4libkqueue();
 #endif
-restart:
     nret = epoll_wait(kqueue_epfd(kq), &epevt[0], nevents, timeout);
     if (nret < 0) {
 #ifdef DARLING
@@ -258,8 +257,9 @@ restart:
         if (errno == EINTR && _signal_handlers_run_4libkqueue() != handlers)
             return (-1);
 #endif
-        if (errno == EINTR) // only happens when ptrace() is called
-           goto restart;
+        /* no events: the caller waits again, for what is left of its timeout */
+        if (errno == EINTR)
+            return (0);
         dbg_perror("epoll_wait");
         return (-1);
     }
