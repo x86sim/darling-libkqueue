@@ -25,6 +25,7 @@
 #include "../darling/listenregistry.h"
 #include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <sys/param.h>
 #endif
 
