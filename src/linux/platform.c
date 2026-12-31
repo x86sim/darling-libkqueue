@@ -24,8 +24,6 @@
 #ifdef DARLING
 #include "../darling/listenregistry.h"
 #include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
-#include <darling/emulation/conversion/errno.h>
-#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <sys/param.h>
 #endif
 
@@ -168,27 +166,21 @@ linux_kevent_wait_hires(
         struct kqueue *kq, 
         const struct timespec *timeout)
 {
-    struct pollfd fds;
     int n;
 
     dbg_printf("waiting for events (timeout=%ld sec %ld nsec)",
             timeout->tv_sec, timeout->tv_nsec);
-    fds.fd = kqueue_epfd(kq);
-    fds.events = POLLIN;
-    fds.revents = 0;
 
     /* not pselect(): the descriptor of the kqueue is in the internal range, whose numbers pass FD_SETSIZE */
 #ifdef DARLING
-    {
-        /* Linux writes the time that is left into the timeout */
-        struct timespec left = *timeout;
-        long rv = LINUX_SYSCALL(__NR_ppoll, &fds, 1, &left, NULL, 0);
-
-        n = rv < 0 ? -1 : (int) rv;
-        if (rv < 0)
-            errno = errno_linux_to_bsd((int) -rv);
+    /* x86Sim: through an export of libsystem_kernel, for libkqueue_sim.dylib */
+    n = _wait_readable_4libkqueue(kqueue_epfd(kq), timeout);
+    if (n < 0) {
+        errno = -n;
+        n = -1;
     }
 #else
+    struct pollfd fds = { .fd = kqueue_epfd(kq), .events = POLLIN };
     n = ppoll(&fds, 1, timeout, NULL);
 #endif
 
