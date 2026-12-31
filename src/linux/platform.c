@@ -167,26 +167,21 @@ linux_kevent_wait_hires(
         const struct timespec *timeout)
 {
     int n;
-#if HAVE_DECL_PPOLL
-    struct pollfd fds;
 
     dbg_printf("waiting for events (timeout=%ld sec %ld nsec)",
             timeout->tv_sec, timeout->tv_nsec);
-    fds.fd = kqueue_epfd(kq);
-    fds.events = POLLIN;
 
-    n = ppoll(&fds, 1, timeout, NULL);
+    /* not pselect(): the descriptor of the kqueue is in the internal range, whose numbers pass FD_SETSIZE */
+#ifdef DARLING
+    /* x86Sim: through an export of libsystem_kernel, for libkqueue_sim.dylib */
+    n = _wait_readable_4libkqueue(kqueue_epfd(kq), timeout);
+    if (n < 0) {
+        errno = -n;
+        n = -1;
+    }
 #else
-    int epfd;
-    fd_set fds;
-
-    dbg_printf("waiting for events (timeout=%ld sec %ld nsec)",
-            timeout->tv_sec, timeout->tv_nsec);
-
-    epfd = kqueue_epfd(kq);
-    FD_ZERO(&fds);
-    FD_SET(epfd, &fds);
-    n = pselect(epfd + 1, &fds, NULL , NULL, timeout, NULL);
+    struct pollfd fds = { .fd = kqueue_epfd(kq), .events = POLLIN };
+    n = ppoll(&fds, 1, timeout, NULL);
 #endif
 
     if (n < 0) {
@@ -194,7 +189,7 @@ linux_kevent_wait_hires(
             dbg_puts("signal caught");
             return (0);
         }
-        dbg_perror("ppoll(2) or pselect(2)");
+        dbg_perror("ppoll(2)");
         return (-1);
     }
     return (n);
