@@ -191,7 +191,7 @@ knote_free_all_atfork(struct filter *filt)
                 kn->kdata.kn_dupfd = -1;
             }
         }
-        free(kn->kn_mp.buffer); /* x86Sim: EVFILT_MACHPORT's receive buffer (linux/machport.c), NULL for others */
+        linux_machport_buffer_free(kn->kn_mp.buffer); /* x86Sim: EVFILT_MACHPORT's receive buffer (linux/machport.c), NULL for others */
         free(kn);
     }
 #if defined(__linux__)

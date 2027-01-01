@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/queue.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -44,6 +45,25 @@
  * every message would otherwise come back as MACH_RCV_TOO_LARGE and cost the receiver another mach_msg().
  */
 enum { MACHPORT_DEFAULT_BUFFER_SIZE = 32 * 1024 };
+
+/*
+ * A mapping of its own, without the allocator's header in front: a process watches dozens of ports and most never get
+ * a message, so their buffers stay untouched and take no memory (the header alone took a page of each).
+ */
+static void *
+mp_buffer_alloc(void)
+{
+    void *map = mmap(NULL, MACHPORT_DEFAULT_BUFFER_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+
+    return map == MAP_FAILED ? NULL : map;
+}
+
+void
+linux_machport_buffer_free(void *buffer)
+{
+    if (buffer != NULL)
+        (void) munmap(buffer, MACHPORT_DEFAULT_BUFFER_SIZE);
+}
 
 /*
  * EVFILT_MACHPORT knotes are backed by a kqueue channel (kqchan) to darlingserver,
@@ -634,7 +654,7 @@ evfilt_machport_knote_create(struct filter *filt, struct knote *kn)
     memset(&kn->kn_mp, 0, sizeof(kn->kn_mp));
     kn->kn_mp.pending_tail = &kn->kn_mp.pending;
     /* x86Sim: freed with the knote (an event's message may still be read from it), or retired (mp_retire_buffer) */
-    kn->kn_mp.buffer = malloc(MACHPORT_DEFAULT_BUFFER_SIZE);
+    kn->kn_mp.buffer = mp_buffer_alloc();
     if (kn->kn_mp.buffer == NULL)
         return (-1);
 
@@ -969,7 +989,7 @@ mp_retire_buffer(struct knote *kn)
 {
     unsigned int i = __atomic_fetch_add(&mp_retired_next, 1, __ATOMIC_RELAXED) % MP_RETIRED;
 
-    free(__atomic_exchange_n(&mp_retired[i], kn->kn_mp.buffer, __ATOMIC_ACQ_REL));
+    linux_machport_buffer_free(__atomic_exchange_n(&mp_retired[i], kn->kn_mp.buffer, __ATOMIC_ACQ_REL));
     kn->kn_mp.buffer = NULL;
 }
 
