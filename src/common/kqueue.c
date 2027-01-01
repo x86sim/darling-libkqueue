@@ -128,7 +128,7 @@ void kqueue_cleanup(struct kqueue* kq)
     for (next = kq->kq_tofree.lh_first; next != NULL; next = tmp)
     {
         tmp = next->kn_entries2free.le_next;
-        free(next->kn_mp.buffer); /* x86Sim: EVFILT_MACHPORT's receive buffer (linux/machport.c), NULL for others */
+        linux_machport_buffer_free(next->kn_mp.buffer); /* x86Sim: EVFILT_MACHPORT's receive buffer (linux/machport.c), NULL for others */
         free(next);
     }
     LIST_INIT(&kq->kq_tofree);

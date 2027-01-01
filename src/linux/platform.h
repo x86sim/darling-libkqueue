@@ -96,6 +96,7 @@ void linux_vnode_collect(struct filter *filt);
 struct knote *linux_vnode_next_pending(struct filter *filt);
 void linux_vnode_update_wake(struct filter *filt);
 void linux_vnode_atfork(struct filter *filt);
+void linux_machport_buffer_free(void *buffer);
 
 struct linux_machport_event;
 
