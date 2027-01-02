@@ -117,7 +117,7 @@ struct linux_machport_state {
     /* x86Sim: and with them a dserver_kqchan_mach_port_block_t */
     dserver_kqchan_reply_mach_port_read_t event;
     uint32_t channel;   /* x86Sim: the number of a channel without a socket (kn_dupfd is an eventfd then), else 0 */
-    int answer;         /* x86Sim: the request on such a channel is done (1) or has failed (-1) */
+    int answer;         /* x86Sim: the request on such a channel is done (1), found nothing (2) or has failed (-1) */
     uint32_t consumed;  /* sequence number of the last event received from the server */
     uint32_t arming;    /* the last nonzero value of `armed` */
     unsigned int flags;

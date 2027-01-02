@@ -248,8 +248,12 @@ mp_take(struct knote *kn)
     const dserver_kqchan_reply_mach_port_read_t *event = &kn->kn_mp.event;
     uint64_t count;
 
-    if (read(kn->kdata.kn_dupfd, &count, sizeof(count)) != sizeof(count))
-        return (0);
+    if (read(kn->kdata.kn_dupfd, &count, sizeof(count)) != sizeof(count)) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+            return (0);
+        /* the program closed or replaced a descriptor that is not its own: no answer can come any more */
+        abort();
+    }
 
     if (DSERVER_KQCHAN_COUNTED(count, DSERVER_KQCHAN_COUNT_PROCESSED)) {
         mp_push_event(kn, event->kev.flags, event->kev.fflags, event->kev.data, event->kev.ext);
@@ -261,6 +265,8 @@ mp_take(struct knote *kn)
     kn->kn_mp.consumed += (uint32_t) (count / DSERVER_KQCHAN_COUNT_STEP);
     if (DSERVER_KQCHAN_COUNTED(count, DSERVER_KQCHAN_COUNT_ANSWER))
         kn->kn_mp.answer = 1;
+    if (DSERVER_KQCHAN_COUNTED(count, DSERVER_KQCHAN_COUNT_EMPTY))
+        kn->kn_mp.answer = 2;
     if (DSERVER_KQCHAN_COUNTED(count, DSERVER_KQCHAN_COUNT_FAILED))
         kn->kn_mp.answer = -1;
     return (1);
@@ -327,12 +333,13 @@ mp_wait_reply(struct knote *kn, dserver_kqchan_msgnum_t number, void *reply, siz
         while (kn->kn_mp.answer == 0)
             mp_take_wait(kn);
         rv = kn->kn_mp.answer < 0 ? -1 : 0;
-        kn->kn_mp.answer = 0;
         /* (the other answers have nothing in them but that it worked, which a zeroed one says) */
-        if (number == dserver_kqchan_msgnum_mach_port_read || number == dserver_kqchan_msgnum_mach_port_read_stack)
+        memset(reply, 0, reply_size);
+        if (kn->kn_mp.answer == 2)
+            ((dserver_kqchan_replyhdr_t *) reply)->code = 0xdead;
+        else if (number == dserver_kqchan_msgnum_mach_port_read || number == dserver_kqchan_msgnum_mach_port_read_stack)
             memcpy(reply, &kn->kn_mp.event, reply_size);
-        else
-            memset(reply, 0, reply_size);
+        kn->kn_mp.answer = 0;
         return ((int) rv);
     }
 
@@ -581,13 +588,6 @@ mp_read(struct kevent64_s *dst, struct knote *kn, struct kevent_qos_s *qos,
         return (-1);
     }
 
-    /*
-     * A notification that was taken together with the answer no longer keeps the descriptor readable. (One that comes by
-     * socket stays there behind the answer.)
-     */
-    if (kn->kn_mp.channel != 0 && mp_has_work(kn) && mp_enabled(kn))
-        mp_wake_raise(kn->kn_kq);
-
     if (reply.header.code == 0xdead) {
         // server indicated there was actually no event available to read right now;
         // drop the event
@@ -632,7 +632,7 @@ linux_machport_copyout_qos(struct kevent64_s *dst, struct knote *kn, void *ptr,
 
     kevent_int_to_64(&kn->kev, dst);
 
-    if (!mp_has_work(kn) && kn->kn_mp.channel != 0) {
+    if (!mp_has_work(kn) && kn->kn_mp.channel != 0 && kn->kdata.kn_dupfd >= 0) {
         /* another thread may have taken the event already */
         if (!mp_take(kn)) {
             dst->filter = EVFILT_DROP;
@@ -762,6 +762,7 @@ evfilt_machport_knote_create(struct filter *filt, struct knote *kn)
 
 	/* x86Sim: asks for a channel without a socket; a libsystem_kernel or a server that does not know them gives one with */
 	static uint32_t channels;
+	static bool known; /* this server has given us one */
 	/* (the count in an eventfd has the host's byte order) */
 	uint32_t channel = !DSERVER_RPC_BIG_ENDIAN_CLIENT && &_dserver_rpc_kqchan_post_4libkqueue != NULL ?
 		__atomic_add_fetch(&channels, 1, __ATOMIC_RELAXED) & INT32_MAX : 0;
@@ -770,11 +771,19 @@ evfilt_machport_knote_create(struct filter *filt, struct knote *kn)
 	int status = _dserver_rpc_kqchan_mach_port_open_4libkqueue(port, (void*)kn->kev.ext[0], kn->kev.ext[1], (uint64_t) channel << 32 | kn->kev.fflags, &kn->kdata.kn_dupfd);
 	if (status < 0) {
 		dbg_printf("evfilt_machport_open: %s", strerror(-status));
+		if (channel != 0 && known) {
+			/* the server may have made it: a descriptor that does not fit into this process any more is lost on the way */
+			dserver_kqchan_call_mach_port_detach_t call = { .header = {
+				.number = dserver_kqchan_msgnum_mach_port_detach, .pid = getpid(), .tid = THREAD_ID } };
+			_dserver_rpc_kqchan_post_4libkqueue(channel, NULL, &call, sizeof(call));
+		}
 		return (-1);
 	}
 
-	if (fstat(kn->kdata.kn_dupfd, &st) == 0 && !S_ISSOCK(st.st_mode))
+	if (fstat(kn->kdata.kn_dupfd, &st) == 0 && !S_ISSOCK(st.st_mode)) {
 		kn->kn_mp.channel = channel;
+		known = true;
+	}
 
 	dbg_printf("evfilt_machport_open: listening to FD %d for events %d", kn->kdata.kn_dupfd, ev.events);
 
@@ -1122,12 +1131,16 @@ linux_machport_after_copyout(struct kqueue *kq)
     struct knote *kn;
     int wake = 0;
 
-    /* Publish queued messages to poll/epoll even between kevent calls. */
+    /*
+     * Publish queued messages to poll/epoll even between kevent calls, and to the threads that sleep in epoll_wait(): what this
+     * thread has taken together with the event it returns (a notification, the server's `wanted`) is in no descriptor any more.
+     */
     LIST_FOREACH(kn, &kq->kq_machports, kn_mp.entries) {
-        if ((kn->kn_mp.flags & MP_MORE) && mp_enabled(kn)) {
+        if (!mp_enabled(kn))
+            continue;
+        if (kn->kn_mp.flags & MP_MORE)
             mp_arm(kn);
-            wake |= mp_has_work(kn);
-        }
+        wake |= mp_has_work(kn);
     }
     if (wake)
         mp_wake_raise(kq);
