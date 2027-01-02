@@ -25,6 +25,7 @@
 #include <sys/mman.h>
 #include <sys/queue.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -36,6 +37,9 @@
 #include <darlingserver/rpc-supplement.h>
 
 #include "private.h"
+
+/* x86Sim: missing in an older libsystem_kernel */
+extern __typeof__(_dserver_rpc_kqchan_post_4libkqueue) _dserver_rpc_kqchan_post_4libkqueue __attribute__((weak_import));
 
 /*
  * Messages are received with the event (MACH_RCV_MSG in fflags) into the receive area of the kevent_qos caller when
@@ -113,6 +117,9 @@ union mp_message {
     dserver_kqchan_reply_mach_port_modify_t modify;
     dserver_kqchan_reply_mach_port_detach_t detach;
 };
+
+_Static_assert(offsetof(struct linux_machport_state, event) == offsetof(dserver_kqchan_mach_port_block_t, event),
+    "the server writes the event here");
 
 static int
 mp_sequence_newer(uint32_t a, uint32_t b)
@@ -221,6 +228,59 @@ mp_wake_raise(struct kqueue *kq)
     }
 }
 
+/* Sends a request on the channel; returns -1 when it could not. */
+static ssize_t
+mp_send(struct knote *kn, const void *call, size_t size)
+{
+    if (kn->kn_mp.channel == 0)
+        return send(kn->kdata.kn_dupfd, call, size, 0);
+    _dserver_rpc_kqchan_post_4libkqueue(kn->kn_mp.channel, &kn->kn_mp.armed, call, size);
+    return ((ssize_t) size);
+}
+
+/*
+ * A channel without a socket: takes what the server has added to the eventfd since the last time and notes all of it in the
+ * knote, whatever the caller waits for. Returns 1, or 0 if there was nothing.
+ */
+static int
+mp_take(struct knote *kn)
+{
+    const dserver_kqchan_reply_mach_port_read_t *event = &kn->kn_mp.event;
+    uint64_t count;
+
+    if (read(kn->kdata.kn_dupfd, &count, sizeof(count)) != sizeof(count)) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+            return (0);
+        /* the program closed or replaced a descriptor that is not its own: no answer can come any more */
+        abort();
+    }
+
+    if (DSERVER_KQCHAN_COUNTED(count, DSERVER_KQCHAN_COUNT_PROCESSED)) {
+        mp_push_event(kn, event->kev.flags, event->kev.fflags, event->kev.data, event->kev.ext);
+        if (event->header.code & DSERVER_KQCHAN_MACH_PORT_MORE)
+            kn->kn_mp.flags |= MP_MORE;
+    }
+    if (DSERVER_KQCHAN_COUNTED(count, DSERVER_KQCHAN_COUNT_NOTIFY))
+        kn->kn_mp.flags |= MP_PENDING_READ;
+    kn->kn_mp.consumed += (uint32_t) (count / DSERVER_KQCHAN_COUNT_STEP);
+    if (DSERVER_KQCHAN_COUNTED(count, DSERVER_KQCHAN_COUNT_ANSWER))
+        kn->kn_mp.answer = 1;
+    if (DSERVER_KQCHAN_COUNTED(count, DSERVER_KQCHAN_COUNT_EMPTY))
+        kn->kn_mp.answer = 2;
+    if (DSERVER_KQCHAN_COUNTED(count, DSERVER_KQCHAN_COUNT_FAILED))
+        kn->kn_mp.answer = -1;
+    return (1);
+}
+
+/* As mp_take(), but waits for something. */
+static void
+mp_take_wait(struct knote *kn)
+{
+    do {
+        (void) _wait_readable_4libkqueue(kn->kdata.kn_dupfd, NULL);
+    } while (!mp_take(kn));
+}
+
 /* Handles a message the server sent on its own; returns -1 for any other message. */
 static int
 mp_handle_server_message(struct knote *kn, const union mp_message *msg, ssize_t len)
@@ -269,6 +329,20 @@ mp_wait_reply(struct knote *kn, dserver_kqchan_msgnum_t number, void *reply, siz
     union mp_message msg;
     ssize_t rv;
 
+    if (kn->kn_mp.channel != 0) {
+        while (kn->kn_mp.answer == 0)
+            mp_take_wait(kn);
+        rv = kn->kn_mp.answer < 0 ? -1 : 0;
+        /* (the other answers have nothing in them but that it worked, which a zeroed one says) */
+        memset(reply, 0, reply_size);
+        if (kn->kn_mp.answer == 2)
+            ((dserver_kqchan_replyhdr_t *) reply)->code = 0xdead;
+        else if (number == dserver_kqchan_msgnum_mach_port_read || number == dserver_kqchan_msgnum_mach_port_read_stack)
+            memcpy(reply, &kn->kn_mp.event, reply_size);
+        kn->kn_mp.answer = 0;
+        return ((int) rv);
+    }
+
     for (;;) {
         rv = recv(kn->kdata.kn_dupfd, &msg, sizeof(msg), 0);
         if (rv < 0) {
@@ -305,6 +379,10 @@ mp_collect(struct knote *kn)
     ssize_t rv;
 
     while (mp_sequence_newer(target, kn->kn_mp.consumed)) {
+        if (kn->kn_mp.channel != 0) {
+            mp_take_wait(kn);
+            continue;
+        }
         rv = recv(kn->kdata.kn_dupfd, &msg, sizeof(msg), 0);
         if (rv < 0 && errno == EINTR)
             continue;
@@ -327,7 +405,7 @@ mp_send_arm(struct knote *kn)
     call.default_buffer = (uint64_t) (uintptr_t) kn->kn_mp.buffer;
     call.default_buffer_size = MACHPORT_DEFAULT_BUFFER_SIZE;
 
-    if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0) {
+    if (mp_send(kn, &call, sizeof(call)) < 0) {
         dbg_printf("machport: sending arm failed: %d (%s)", errno, strerror(errno));
         return (-1);
     }
@@ -456,6 +534,24 @@ mp_disarm(struct knote *kn)
     __atomic_store_n(&kn->kn_mp.armed, 0, __ATOMIC_SEQ_CST);
 }
 
+/*
+ * The server may write the knote's memory (or receive a message for it) until it has
+ * acknowledged the detach; the events it sends before that are collected on the way.
+ */
+static void
+mp_detach(struct knote *kn)
+{
+    dserver_kqchan_call_mach_port_detach_t call;
+    dserver_kqchan_reply_mach_port_detach_t reply;
+
+    call.header.number = dserver_kqchan_msgnum_mach_port_detach;
+    call.header.pid = getpid();
+    call.header.tid = THREAD_ID;
+    if (mp_send(kn, &call, sizeof(call)) < 0
+            || mp_wait_reply(kn, dserver_kqchan_msgnum_mach_port_detach, &reply, sizeof(reply)) < 0)
+        dbg_puts("machport: detaching the channel failed");
+}
+
 static int
 mp_has_work(const struct knote *kn)
 {
@@ -482,7 +578,7 @@ mp_read(struct kevent64_s *dst, struct knote *kn, struct kevent_qos_s *qos,
             call.default_buffer += call.default_buffer_size - UINT32_MAX;
         call.default_buffer_size = UINT32_MAX;
     }
-    if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0) {
+    if (mp_send(kn, &call, sizeof(call)) < 0) {
         dbg_printf("evfilt_machport_copyout() sending request failed: %d (%s)", errno, strerror(errno));
         return (-1);
     }
@@ -536,7 +632,13 @@ linux_machport_copyout_qos(struct kevent64_s *dst, struct knote *kn, void *ptr,
 
     kevent_int_to_64(&kn->kev, dst);
 
-    if (!mp_has_work(kn) && kn->kdata.kn_dupfd >= 0) {
+    if (!mp_has_work(kn) && kn->kn_mp.channel != 0 && kn->kdata.kn_dupfd >= 0) {
+        /* another thread may have taken the event already */
+        if (!mp_take(kn)) {
+            dst->filter = EVFILT_DROP;
+            return (0);
+        }
+    } else if (!mp_has_work(kn) && kn->kdata.kn_dupfd >= 0) {
         union mp_message msg;
         ssize_t rv;
 
@@ -658,10 +760,29 @@ evfilt_machport_knote_create(struct filter *filt, struct knote *kn)
     if (kn->kn_mp.buffer == NULL)
         return (-1);
 
-	int status = _dserver_rpc_kqchan_mach_port_open_4libkqueue(port, (void*)kn->kev.ext[0], kn->kev.ext[1], kn->kev.fflags, &kn->kdata.kn_dupfd);
+	/* x86Sim: asks for a channel without a socket; a libsystem_kernel or a server that does not know them gives one with */
+	static uint32_t channels;
+	static bool known; /* this server has given us one */
+	/* (the count in an eventfd has the host's byte order) */
+	uint32_t channel = !DSERVER_RPC_BIG_ENDIAN_CLIENT && &_dserver_rpc_kqchan_post_4libkqueue != NULL ?
+		__atomic_add_fetch(&channels, 1, __ATOMIC_RELAXED) & INT32_MAX : 0;
+	struct stat st;
+
+	int status = _dserver_rpc_kqchan_mach_port_open_4libkqueue(port, (void*)kn->kev.ext[0], kn->kev.ext[1], (uint64_t) channel << 32 | kn->kev.fflags, &kn->kdata.kn_dupfd);
 	if (status < 0) {
 		dbg_printf("evfilt_machport_open: %s", strerror(-status));
+		if (channel != 0 && known) {
+			/* the server may have made it: a descriptor that does not fit into this process any more is lost on the way */
+			dserver_kqchan_call_mach_port_detach_t call = { .header = {
+				.number = dserver_kqchan_msgnum_mach_port_detach, .pid = getpid(), .tid = THREAD_ID } };
+			_dserver_rpc_kqchan_post_4libkqueue(channel, NULL, &call, sizeof(call));
+		}
 		return (-1);
+	}
+
+	if (fstat(kn->kdata.kn_dupfd, &st) == 0 && !S_ISSOCK(st.st_mode)) {
+		kn->kn_mp.channel = channel;
+		known = true;
 	}
 
 	dbg_printf("evfilt_machport_open: listening to FD %d for events %d", kn->kdata.kn_dupfd, ev.events);
@@ -671,6 +792,8 @@ evfilt_machport_knote_create(struct filter *filt, struct knote *kn)
 
     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
         dbg_printf("epoll_ctl(2): %s", strerror(errno));
+        if (kn->kn_mp.channel != 0)
+            mp_detach(kn);
         (void) __close_for_kqueue(kn->kdata.kn_dupfd);
         kn->kdata.kn_dupfd = -1;
         return (-1);
@@ -709,7 +832,7 @@ evfilt_machport_knote_modify(struct filter *filt, struct knote *kn,
 	if (use_area && !used_area)
 		mp_disarm(kn);
 
-	rv = send(kn->kdata.kn_dupfd, &call, sizeof(call), 0);
+	rv = mp_send(kn, &call, sizeof(call));
 	if (rv < 0) {
 		dbg_printf("evfilt_machport_knote_modify send failed: %d (%s)", errno, strerror(errno));
 		goto failed;
@@ -764,29 +887,24 @@ evfilt_machport_knote_delete(struct filter *filt, struct knote *kn)
     /* the knote of a forked child shares the channel with the parent's knote: leave the channel alone */
     int forked = (kn->kn_kq->kq_id < 0);
 
-    if ((kn->kev.flags & EV_DISABLE) == 0 && !forked) {
+    /*
+     * An eventfd that the server has, too, stays in the epoll after our close, with a pointer to this knote: it is taken out
+     * in any case (a disabled knote is not in it).
+     */
+    if (kn->kn_mp.channel != 0 && !forked) {
+        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0 && errno != ENOENT)
+            dbg_perror("epoll_ctl(2)");
+    } else if ((kn->kev.flags & EV_DISABLE) == 0 && !forked) {
         /* The channel is closed even if its epoll entry is already
          * gone; the knote is freed regardless of the result. */
         if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0)
             dbg_perror("epoll_ctl(2)");
     }
 
-    if ((kn->kn_mp.flags & MP_ARMED_ONCE) && !forked) {
-        dserver_kqchan_call_mach_port_detach_t call;
-        dserver_kqchan_reply_mach_port_detach_t reply;
-
+    /* (without a socket there is no hang-up that would tell the server) */
+    if ((kn->kn_mp.channel != 0 || (kn->kn_mp.flags & MP_ARMED_ONCE)) && !forked) {
         mp_disarm(kn);
-
-        /*
-         * The server may write the knote's memory (or receive a message for it) until it has
-         * acknowledged the detach; the events it sends before that are collected on the way.
-         */
-        call.header.number = dserver_kqchan_msgnum_mach_port_detach;
-        call.header.pid = getpid();
-        call.header.tid = THREAD_ID;
-        if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0
-                || mp_wait_reply(kn, dserver_kqchan_msgnum_mach_port_detach, &reply, sizeof(reply)) < 0)
-            dbg_puts("machport: detaching the channel failed");
+        mp_detach(kn);
     }
 
 	(void) __close_for_kqueue(kn->kdata.kn_dupfd);
@@ -924,8 +1042,16 @@ linux_machport_wait_exit(struct kqueue *kq, int nready, int nevents)
         }
     }
 
-    if (nready < 0)
+    if (nready < 0) {
+        /* (a signal handler ran: this thread returns no event, but what it has just taken is in no descriptor any more) */
+        LIST_FOREACH(kn, &kq->kq_machports, kn_mp.entries) {
+            if (linux_machport_deliverable(kn) || (mp_enabled(kn) && mp_has_work(kn))) {
+                mp_wake_raise(kq);
+                break;
+            }
+        }
         return (nready);
+    }
 
     epevt = linux_kevent_epevt();
 
@@ -1013,12 +1139,16 @@ linux_machport_after_copyout(struct kqueue *kq)
     struct knote *kn;
     int wake = 0;
 
-    /* Publish queued messages to poll/epoll even between kevent calls. */
+    /*
+     * Publish queued messages to poll/epoll even between kevent calls, and to the threads that sleep in epoll_wait(): what this
+     * thread has taken together with the event it returns (a notification, the server's `wanted`) is in no descriptor any more.
+     */
     LIST_FOREACH(kn, &kq->kq_machports, kn_mp.entries) {
-        if ((kn->kn_mp.flags & MP_MORE) && mp_enabled(kn)) {
+        if (!mp_enabled(kn))
+            continue;
+        if (kn->kn_mp.flags & MP_MORE)
             mp_arm(kn);
-            wake |= mp_has_work(kn);
-        }
+        wake |= mp_has_work(kn);
     }
     if (wake)
         mp_wake_raise(kq);
