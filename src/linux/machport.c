@@ -1042,8 +1042,16 @@ linux_machport_wait_exit(struct kqueue *kq, int nready, int nevents)
         }
     }
 
-    if (nready < 0)
+    if (nready < 0) {
+        /* (a signal handler ran: this thread returns no event, but what it has just taken is in no descriptor any more) */
+        LIST_FOREACH(kn, &kq->kq_machports, kn_mp.entries) {
+            if (linux_machport_deliverable(kn) || (mp_enabled(kn) && mp_has_work(kn))) {
+                mp_wake_raise(kq);
+                break;
+            }
+        }
         return (nready);
+    }
 
     epevt = linux_kevent_epevt();
 
